@@ -1,20 +1,31 @@
+import { normalizeEditSegs } from "./editing";
 import { setupL10N, t } from "./libs/l10n";
-import zhCN from "./translations/zhCN";
-import css from "./styles.css?raw";
-import type { DbId, EditorArg } from "./orca";
-import { newNoteId, readNotes, saveNotes } from "./notes";
-import type { BlockNote } from "./notes";
-import { currentSelectionRect, locateNoteInBlock, resolveCursorRange, unionRect } from "./selection";
-import type { NoteRange, Rect } from "./selection";
-import { mountOverlay, openNoteEditor, refreshOverlay, unmountOverlay } from "./overlay";
+import type { EditSeg } from "./notes";
+import {
+  buildNoteArgs,
+  deleteNoteFormat,
+  editSegsEqualNoteSegs,
+  findNoteFragments,
+  KNOTE_FORMAT,
+  materializeSegs,
+  newNoteId,
+  noteArgsOfFragment,
+  resolveHostBlockId,
+  writeNoteFormat,
+} from "./notes";
+import type { EditorArg } from "./orca";
 import type { NoteTarget } from "./overlay";
+import { mountOverlay, openNoteEditor, unmountOverlay } from "./overlay";
+import type { Rect } from "./selection";
+import {
+  currentSelectionRect,
+  resolveCursorRange,
+  selectedFragmentRange,
+} from "./selection";
+import css from "./styles.css?raw";
+import zhCN from "./translations/zhCN";
 
 let pluginName = "";
-
-function findAnchorRect(range: NoteRange): Rect | null {
-  const located = locateNoteInBlock(range.blockId, range.start, range.end, range.text);
-  return located ? unionRect(located.rects) : null;
-}
 
 function centerRect(): Rect {
   const width = 240;
@@ -24,13 +35,20 @@ function centerRect(): Rect {
   return { left, top, right: left + width, bottom: top + height, width, height };
 }
 
-async function persistNotes(blockId: DbId, notes: BlockNote[]): Promise<void> {
-  try {
-    await saveNotes(blockId, notes);
-    refreshOverlay();
-  } catch (err) {
-    orca.notify("error", t("Failed to save note: ${error}", { error: String(err) }));
+function selectionOverlapsNote(cursor: EditorArg[2]): boolean {
+  const range = selectedFragmentRange(cursor);
+  const blockId = cursor?.anchor?.blockId;
+  if (!range || blockId == null) return false;
+  const content = orca.state.blocks[resolveHostBlockId(blockId)]?.content;
+  if (!content) return false;
+  for (let i = range[0]; i <= range[1]; i++) {
+    if (noteArgsOfFragment(content[i])) return true;
   }
+  return false;
+}
+
+function notifyError(err: unknown): void {
+  orca.notify("error", t("Failed to save note: ${error}", { error: String(err) }));
 }
 
 function addNoteCommand([, , cursor]: EditorArg) {
@@ -39,62 +57,78 @@ function addNoteCommand([, , cursor]: EditorArg) {
     orca.notify("warn", t("Select some text inside a single block first"));
     return null;
   }
-  const anchor = findAnchorRect(range) ?? currentSelectionRect() ?? centerRect();
+  if (selectionOverlapsNote(cursor)) {
+    orca.notify("warn", t("Selected text already has a note"));
+    return null;
+  }
+  const hostId = range.blockId;
+  const anchor = currentSelectionRect() ?? centerRect();
   void openNoteEditor({
     mode: "create",
-    quote: range.text,
-    initialContent: "",
     anchor,
-  }).then((result) => {
+    hostId,
+    initialSegs: [],
+    canDelete: false,
+  }).then(async (result) => {
     if (result.action !== "save") return;
-    const content = result.content.trim();
-    if (!content) return;
-    const now = Date.now();
-    const note: BlockNote = {
-      id: newNoteId(),
-      text: range.text,
-      start: range.start,
-      end: range.end,
-      note: content,
-      createdAt: now,
-      updatedAt: now,
-    };
-    return persistNotes(range.blockId, [...readNotes(range.blockId), note]);
+    const segs = normalizeEditSegs(result.segs);
+    if (segs.length === 0) return;
+    try {
+      await orca.commands.invokeGroup(async () => {
+        const { segs: noteSegs, targets } = await materializeSegs(hostId, segs);
+        const args = buildNoteArgs(hostId, newNoteId(hostId), noteSegs, targets);
+        await orca.commands.invokeEditorCommand(
+          "core.editor.formatSelectedText",
+          cursor,
+          KNOTE_FORMAT,
+          args,
+        );
+      });
+    } catch (err) {
+      notifyError(err);
+    }
   });
   return null;
 }
 
-async function editExistingNote(target: NoteTarget): Promise<void> {
+async function editNote(target: NoteTarget): Promise<void> {
+  const { ctx, noteID } = target;
+  const found = findNoteFragments(ctx.hostId, noteID);
+  if (!found) return;
+  const initialSegs: EditSeg[] = found.args.note.segs.map((seg) =>
+    seg.t === "t"
+      ? { t: "t", v: seg.v }
+      : { t: "r", refId: seg.v, ...(seg.a ? { a: seg.a } : {}) },
+  );
   const result = await openNoteEditor({
     mode: "edit",
-    quote: target.text,
-    initialContent: target.note,
     anchor: target.anchor,
+    hostId: ctx.hostId,
+    initialSegs,
+    canDelete: true,
   });
   if (result.action === "cancel") return;
-  const notes = readNotes(target.blockId);
-  const index = notes.findIndex((n) => n.id === target.noteId);
-  if (index < 0) return;
-  const content = result.action === "save" ? result.content.trim() : "";
-  if (content === "" || content === notes[index].note) {
-    if (result.action === "save" && content === notes[index].note) return;
-    const next = notes.filter((_, i) => i !== index);
-    await persistNotes(target.blockId, next);
-    return;
+  try {
+    const fresh = findNoteFragments(ctx.hostId, noteID);
+    if (!fresh) return;
+    if (result.action === "delete") {
+      await deleteNoteFormat(ctx.hostId, noteID);
+      return;
+    }
+    const segs = normalizeEditSegs(result.segs);
+    if (segs.length === 0) {
+      await deleteNoteFormat(ctx.hostId, noteID);
+      return;
+    }
+    if (editSegsEqualNoteSegs(segs, fresh.args.note.segs)) return;
+    await orca.commands.invokeGroup(async () => {
+      const { segs: noteSegs, targets } = await materializeSegs(ctx.hostId, segs);
+      const args = buildNoteArgs(ctx.hostId, noteID, noteSegs, targets);
+      await writeNoteFormat(ctx, fresh.first, fresh.last, args);
+    });
+  } catch (err) {
+    notifyError(err);
   }
-  const next = notes.map((n, i) =>
-    i === index
-      ? {
-          ...n,
-          note: content,
-          updatedAt: Date.now(),
-          start: target.start,
-          end: target.end,
-          text: target.text,
-        }
-      : n,
-  );
-  await persistNotes(target.blockId, next);
 }
 
 export async function load(_name: string) {
@@ -107,15 +141,17 @@ export async function load(_name: string) {
     `${pluginName}.addNote`,
     addNoteCommand,
     () => {},
-    { label: t("Add note"), hasArgs: true },
+    { label: t("Add note") },
   );
   orca.toolbar.registerToolbarButton(`${pluginName}.noteButton`, {
     icon: "ti ti-note",
     tooltip: t("Add note"),
     command: `${pluginName}.addNote`,
   });
-  mountOverlay((target) => {
-    void editExistingNote(target);
+  mountOverlay({
+    onEditNote: (target) => {
+      void editNote(target);
+    },
   });
 
   console.log(`${pluginName} loaded.`);

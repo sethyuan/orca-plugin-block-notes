@@ -1,3 +1,4 @@
+import { noteArgsOfFragment, resolveHostBlockId } from "./notes";
 import type { Block, ContentFragment, CursorData, DbId } from "./orca";
 
 export type NoteRange = {
@@ -16,20 +17,21 @@ export type Rect = {
   height: number;
 };
 
-export type LocatedRange = {
-  rects: Rect[];
-  start: number;
-  end: number;
-  text: string;
+export type BlockDomContext = {
+  hostId: DbId;
+  cursorBlockId: DbId;
+  mirror?: { blockId: string; mirrorId: string };
+  rootBlockId: DbId;
+  panelId: string;
 };
 
-type TextSpan = { node: Text; start: number; end: number };
+const KNOTE_CLASS = "knote";
 
 function fragmentText(fragment: ContentFragment | undefined): string {
-  if (fragment == null) return "";
-  const value = fragment.v;
-  if (typeof value === "string") return value;
-  if (typeof value === "number") return String(value);
+  const value = fragment?.v;
+  if (typeof value === "string" || typeof value === "number") {
+    return String(value);
+  }
   return "";
 }
 
@@ -55,7 +57,8 @@ export function resolveCursorRange(cursor: CursorData | null): NoteRange | null 
   const anchor = cursor?.anchor;
   const focus = cursor?.focus;
   if (!anchor || !focus || anchor.blockId !== focus.blockId) return null;
-  const block = orca.state.blocks[anchor.blockId];
+  const hostId = resolveHostBlockId(anchor.blockId);
+  const block = orca.state.blocks[hostId];
   if (!block) return null;
   const forward =
     anchor.index < focus.index ||
@@ -69,148 +72,43 @@ export function resolveCursorRange(cursor: CursorData | null): NoteRange | null 
   if (end > plain.length) return null;
   const text = plain.slice(start, end);
   if (text.length === 0) return null;
-  return { blockId: block.id, start, end, text };
+  return { blockId: hostId, start, end, text };
 }
 
-function collectTextSpans(root: HTMLElement): { spans: TextSpan[]; text: string } {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  const spans: TextSpan[] = [];
-  let text = "";
-  let node = walker.nextNode();
-  while (node) {
-    const value = node.nodeValue ?? "";
-    if (value.length > 0) {
-      spans.push({ node: node as Text, start: text.length, end: text.length + value.length });
-      text += value;
-    }
-    node = walker.nextNode();
-  }
-  return { spans, text };
+export function selectedFragmentRange(
+  cursor: CursorData | null,
+): [number, number] | null {
+  const anchor = cursor?.anchor;
+  const focus = cursor?.focus;
+  if (!anchor || !focus || anchor.blockId !== focus.blockId) return null;
+  const content = orca.state.blocks[resolveHostBlockId(anchor.blockId)]?.content;
+  if (!content?.length) return null;
+  const forward =
+    anchor.index < focus.index ||
+    (anchor.index === focus.index && anchor.offset <= focus.offset);
+  const start = forward ? anchor : focus;
+  const end = forward ? focus : anchor;
+  const startIndex =
+    start.isInline && start.offset < fragmentText(content[start.index]).length
+      ? start.index
+      : start.isInline
+        ? start.index + 1
+        : start.index;
+  const endIndex = end.isInline && end.offset > 0 ? end.index : end.index - 1;
+  if (startIndex > endIndex) return null;
+  return [Math.max(0, startIndex), Math.min(content.length - 1, endIndex)];
 }
 
-function ownContentEl(blockEl: HTMLElement): HTMLElement | null {
-  const candidates = blockEl.querySelectorAll<HTMLElement>(".orca-repr-main-content");
-  for (const el of candidates) {
-    if (el.closest(".orca-block") === blockEl) return el;
-  }
-  return null;
-}
-
-function relocateRange(
-  text: string,
-  start: number,
-  end: number,
-  noteText: string,
-): { start: number; end: number } | null {
-  if (start >= 0 && end <= text.length && text.slice(start, end) === noteText) {
-    return { start, end };
-  }
-  if (!noteText) return null;
-  let best = -1;
-  let bestDist = Infinity;
-  let index = text.indexOf(noteText);
-  while (index !== -1) {
-    const dist = Math.abs(index - start);
-    if (dist < bestDist) {
-      best = index;
-      bestDist = dist;
-    }
-    index = text.indexOf(noteText, index + 1);
-  }
-  if (best < 0) return null;
-  return { start: best, end: best + noteText.length };
-}
-
-function buildRange(spans: TextSpan[], start: number, end: number): Range | null {
-  let startNode: Text | null = null;
-  let startOffset = 0;
-  let endNode: Text | null = null;
-  let endOffset = 0;
-  for (const span of spans) {
-    if (startNode == null && start >= span.start && start < span.end) {
-      startNode = span.node;
-      startOffset = start - span.start;
-    }
-    if (endNode == null && end > span.start && end <= span.end) {
-      endNode = span.node;
-      endOffset = end - span.start;
-    }
-    if (startNode && endNode) break;
-  }
-  if (!startNode || !endNode) return null;
-  const range = document.createRange();
-  try {
-    range.setStart(startNode, startOffset);
-    range.setEnd(endNode, endOffset);
-  } catch {
-    return null;
-  }
-  return range;
-}
-
-export function locateNoteInBlock(
-  blockId: DbId,
-  start: number,
-  end: number,
-  noteText: string,
-): LocatedRange | null {
-  const blockEls = Array.from(
-    document.querySelectorAll<HTMLElement>(`.orca-block[data-id="${blockId}"]`),
-  );
-  if (blockEls.length === 0) return null;
-  const rects: Rect[] = [];
-  let resolved: { start: number; end: number; text: string } | null = null;
-  for (const blockEl of blockEls) {
-    const contentEl = ownContentEl(blockEl);
-    if (!contentEl) continue;
-    const { spans, text } = collectTextSpans(contentEl);
-    if (spans.length === 0) continue;
-    const located = relocateRange(text, start, end, noteText);
-    if (!located) continue;
-    const range = buildRange(spans, located.start, located.end);
-    if (!range) continue;
-    const clientRects = Array.from(range.getClientRects()).filter(
-      (r) =>
-        r.width > 0 &&
-        r.height > 0 &&
-        r.bottom >= -200 &&
-        r.top <= window.innerHeight + 200,
-    );
-    for (const r of clientRects) {
-      rects.push({
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-        width: r.width,
-        height: r.height,
-      });
-    }
-    if (!resolved) {
-      resolved = {
-        start: located.start,
-        end: located.end,
-        text: text.slice(located.start, located.end),
-      };
-    }
-  }
-  if (!resolved || rects.length === 0) return null;
-  return { rects, ...resolved };
-}
-
-export function unionRect(rects: Rect[]): Rect | null {
-  if (rects.length === 0) return null;
-  let left = Infinity;
-  let top = Infinity;
-  let right = -Infinity;
-  let bottom = -Infinity;
-  for (const r of rects) {
-    left = Math.min(left, r.left);
-    top = Math.min(top, r.top);
-    right = Math.max(right, r.right);
-    bottom = Math.max(bottom, r.bottom);
-  }
-  return { left, top, right, bottom, width: right - left, height: bottom - top };
+export function rectOfElement(el: Element): Rect {
+  const r = el.getBoundingClientRect();
+  return {
+    left: r.left,
+    top: r.top,
+    right: r.right,
+    bottom: r.bottom,
+    width: r.width,
+    height: r.height,
+  };
 }
 
 export function currentSelectionRect(): Rect | null {
@@ -218,5 +116,65 @@ export function currentSelectionRect(): Rect | null {
   if (!selection || selection.rangeCount === 0) return null;
   const r = selection.getRangeAt(0).getBoundingClientRect();
   if (r.width === 0 && r.height === 0) return null;
-  return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+  return {
+    left: r.left,
+    top: r.top,
+    right: r.right,
+    bottom: r.bottom,
+    width: r.width,
+    height: r.height,
+  };
+}
+
+export function domContextFromElement(el: Element): BlockDomContext | null {
+  const blockEl = el.closest<HTMLElement>(".orca-block");
+  if (!blockEl) return null;
+  const ownId = Number(blockEl.dataset.id);
+  const mirroredId = Number(blockEl.dataset.mirrorId);
+  const hasOwn = Number.isFinite(ownId) && ownId > 0;
+  const hasMirror = Number.isFinite(mirroredId) && mirroredId > 0;
+  const hostId = hasMirror ? mirroredId : ownId;
+  if (!Number.isFinite(hostId) || hostId <= 0) return null;
+  const rootEl = blockEl.closest<HTMLElement>(
+    ":not(.orca-repr-children, .orca-nonroot)>.orca-block[data-id]",
+  );
+  const rootBlockId = Number(rootEl?.dataset.id);
+  const panelId =
+    blockEl.closest<HTMLElement>(".orca-panel")?.dataset.panelId ??
+    orca.state.activePanel;
+  return {
+    hostId,
+    cursorBlockId: hasOwn ? ownId : hostId,
+    ...(hasMirror
+      ? { mirror: { blockId: String(ownId), mirrorId: String(mirroredId) } }
+      : {}),
+    rootBlockId: Number.isFinite(rootBlockId) && rootBlockId > 0 ? rootBlockId : hostId,
+    panelId,
+  };
+}
+
+export function isKnoteElement(el: Element): boolean {
+  return el.classList.contains("orca-inline") && el.classList.contains(KNOTE_CLASS);
+}
+
+export function fragmentIndexForInline(el: Element): number {
+  const contentEl = el.closest<HTMLElement>(".orca-repr-main-content");
+  if (!contentEl || el.parentElement !== contentEl) return -1;
+  const children = Array.from(contentEl.children);
+  if (children[0]?.classList.contains("orca-none-selectable")) children.shift();
+  return children.indexOf(el);
+}
+
+export function noteIdFromElement(el: Element): string | null {
+  const blockEl = el.closest<HTMLElement>(".orca-block");
+  if (!blockEl) return null;
+  const mirrorId = Number(blockEl.dataset.mirrorId);
+  const ownId = Number(blockEl.dataset.id);
+  const hostId = Number.isFinite(mirrorId) && mirrorId > 0 ? mirrorId : ownId;
+  if (!Number.isFinite(hostId) || hostId <= 0) return null;
+  const index = fragmentIndexForInline(el);
+  if (index < 0) return null;
+  const fragment = orca.state.blocks[hostId]?.content?.[index];
+  const args = noteArgsOfFragment(fragment);
+  return args?.note.id ?? null;
 }

@@ -1,6 +1,6 @@
 {
   "name": "block-notes",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,6 +11,9 @@
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "valtio": "^1.13.2"
+  },
+  "dependencies": {
+    "short-unique-id": "^5.3.2"
   },
   "devDependencies": {
     "@types/react": "^18.3.1",

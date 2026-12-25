@@ -1,201 +1,240 @@
-import type { DbId } from "./orca";
-import { readAllNoteBlocks } from "./notes";
-import type { BlockNote } from "./notes";
-import { locateNoteInBlock } from "./selection";
-import type { Rect } from "./selection";
+import { NoteEditor } from "./editor";
 import { t } from "./libs/l10n";
+import type { EditSeg, NoteArgs, NoteRefSeg } from "./notes";
+import {
+  defaultChipText,
+  ensureBlocks,
+  findNoteFragments,
+  reprOf,
+  resolveRefTarget,
+} from "./notes";
+import type { DbId } from "./orca";
+import type { BlockDomContext, Rect } from "./selection";
+import {
+  domContextFromElement,
+  isKnoteElement,
+  noteIdFromElement,
+  rectOfElement,
+} from "./selection";
 
-const { useEffect, useRef, useState } = window.React;
+const { useEffect, useLayoutEffect, useRef, useState } = window.React;
 const { proxy, useSnapshot } = window.Valtio;
 
-type Highlight = {
-  key: string;
-  noteId: string;
-  blockId: DbId;
-  left: number;
-  top: number;
-  width: number;
-  height: number;
-  anchor: Rect;
-  text: string;
-  note: string;
-  start: number;
-  end: number;
-};
-
 export type NoteTarget = {
-  blockId: DbId;
-  noteId: string;
-  text: string;
-  start: number;
-  end: number;
-  note: string;
+  ctx: BlockDomContext;
+  noteID: string;
   anchor: Rect;
 };
 
 export type EditorResult =
-  | { action: "save"; content: string }
+  | { action: "save"; segs: EditSeg[] }
   | { action: "delete" }
   | { action: "cancel" };
+
+type Point = { x: number; y: number };
+
+type TooltipData = {
+  ctx: BlockDomContext;
+  noteID: string;
+  args: NoteArgs;
+  point: Point;
+  anchor: Rect;
+};
 
 type PopupState = {
   session: number;
   mode: "create" | "edit";
-  quote: string;
-  initialContent: string;
   anchor: Rect;
+  hostId: DbId;
+  initialSegs: EditSeg[];
+  canDelete: boolean;
 };
 
 type UiState = {
-  dark: boolean;
-  highlights: Highlight[];
-  tooltip: NoteTarget | null;
+  tooltip: TooltipData | null;
   popup: PopupState | null;
 };
 
 const uiState: UiState = proxy({
-  dark: false,
-  highlights: [] as Highlight[],
-  tooltip: null as NoteTarget | null,
+  tooltip: null as TooltipData | null,
   popup: null as PopupState | null,
 });
 
 let rootEl: HTMLDivElement | null = null;
 let reactRoot: { render: (node: any) => void; unmount: () => void } | null = null;
-let observer: MutationObserver | null = null;
 let unsubscribeState: (() => void) | null = null;
-let rafId: number | null = null;
-let stateDirty = true;
-let cachedNoteBlocks: Map<DbId, BlockNote[]> = new Map();
-let latestHighlights: Highlight[] = [];
 let pendingPopup: ((result: EditorResult) => void) | null = null;
 let popupSession = 0;
 let editNoteHandler: ((target: NoteTarget) => void) | null = null;
-let darkMode = false;
+let hoveredSpan: HTMLElement | null = null;
+let hideTimer: number | null = null;
+let pointer: Point = { x: 0, y: 0 };
+let dismissListenersBound = false;
 
-const POPUP_WIDTH = 360;
-const POPUP_ESTIMATED_HEIGHT = 220;
-const TOOLTIP_MAX_WIDTH = 320;
+const HIDE_DELAY = 320;
+const POINTER_OFFSET = 12;
 
-function popupStyle(anchor: Rect): Record<string, any> {
-  const margin = 8;
-  const left = Math.min(
-    Math.max(margin, anchor.left),
-    Math.max(margin, window.innerWidth - POPUP_WIDTH - margin),
-  );
-  const below = anchor.bottom + 10;
-  const top =
-    below + POPUP_ESTIMATED_HEIGHT <= window.innerHeight - margin
-      ? below
-      : Math.max(margin, anchor.top - POPUP_ESTIMATED_HEIGHT - 10);
-  return { left, top, width: POPUP_WIDTH };
-}
-
-function tooltipStyle(anchor: Rect): Record<string, any> {
-  const left = Math.min(
-    Math.max(8, anchor.left),
-    Math.max(8, window.innerWidth - TOOLTIP_MAX_WIDTH - 8),
-  );
-  if (anchor.top > 140) {
-    return { left, bottom: window.innerHeight - anchor.top + 8 };
+async function jumpToBlock(blockId: DbId, aside: boolean): Promise<void> {
+  if (orca.state.blocks[blockId] == null) await ensureBlocks([blockId]);
+  const repr = reprOf(orca.state.blocks[blockId]);
+  if (repr?.type === "journal") {
+    const args = { date: repr.date };
+    if (aside) orca.nav.openInLastPanel("journal", args);
+    else orca.nav.goTo("journal", args);
+    return;
   }
-  return { left, top: anchor.bottom + 8 };
+  const args = { blockId };
+  if (aside) orca.nav.openInLastPanel("block", args);
+  else orca.nav.goTo("block", args);
 }
 
-function NoteTooltip({ target, onEdit }: { target: NoteTarget; onEdit: (target: NoteTarget) => void }) {
+function cancelHide(): void {
+  if (hideTimer != null) {
+    window.clearTimeout(hideTimer);
+    hideTimer = null;
+  }
+}
+
+function bindDismissListeners(): void {
+  if (dismissListenersBound) return;
+  dismissListenersBound = true;
+  document.addEventListener("mouseleave", hideTooltip);
+  document.addEventListener("scroll", hideTooltip, { capture: true, passive: true });
+  window.addEventListener("resize", hideTooltip);
+}
+
+function unbindDismissListeners(): void {
+  if (!dismissListenersBound) return;
+  dismissListenersBound = false;
+  document.removeEventListener("mouseleave", hideTooltip);
+  document.removeEventListener("scroll", hideTooltip, true);
+  window.removeEventListener("resize", hideTooltip);
+}
+
+function hideTooltip(): void {
+  cancelHide();
+  hoveredSpan = null;
+  if (uiState.tooltip != null) uiState.tooltip = null;
+  unbindDismissListeners();
+}
+
+function pointerInTooltip(): boolean {
+  const tipEl = rootEl?.querySelector<HTMLElement>(".block-notes-tooltip");
+  if (!tipEl) return false;
+  const r = tipEl.getBoundingClientRect();
   return (
-    <div
-      className="block-notes-tooltip"
-      style={tooltipStyle(target.anchor)}
-      onMouseDown={(e) => e.preventDefault()}
-      onClick={() => onEdit(target)}
-    >
-      <div className="block-notes-tooltip-body">{target.note}</div>
-      <div className="block-notes-tooltip-hint">{t("Click to edit")}</div>
-    </div>
+    pointer.x >= r.left - 8 &&
+    pointer.x <= r.right + 8 &&
+    pointer.y >= r.top - 8 &&
+    pointer.y <= r.bottom + 8
   );
 }
 
-function NoteEditor({
-  popup,
-  onSave,
-  onDelete,
-  onCancel,
-}: {
-  popup: PopupState;
-  onSave: (content: string) => void;
-  onDelete: () => void;
-  onCancel: () => void;
-}) {
-  const [value, setValue] = useState(popup.initialContent);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+function scheduleHide(): void {
+  if (uiState.tooltip == null || hideTimer != null) return;
+  hideTimer = window.setTimeout(() => {
+    hideTimer = null;
+    if (uiState.popup) return;
+    if (pointerInTooltip()) return;
+    hideTooltip();
+  }, HIDE_DELAY);
+}
+
+function ViewChip({ hostId, seg }: { hostId: DbId; seg: NoteRefSeg }) {
+  const [text, setText] = useState(
+    () => seg.a || defaultChipText(hostId, seg.v, undefined),
+  );
+  const targetId = resolveRefTarget(hostId, seg.v);
 
   useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.focus();
-    const length = el.value.length;
-    el.setSelectionRange(length, length);
-  }, []);
+    if (seg.a) return undefined;
+    if (targetId == null) return undefined;
+    if (orca.state.blocks[targetId] != null) return undefined;
+    let alive = true;
+    void ensureBlocks([targetId]).then(() => {
+      if (alive) setText(defaultChipText(hostId, seg.v, targetId));
+    });
+    return () => {
+      alive = false;
+    };
+  }, [hostId, seg.v, seg.a, targetId]);
+
+  const onClick = (e: any) => {
+    e.preventDefault();
+    e.stopPropagation();
+    hideTooltip();
+    if (targetId == null) {
+      orca.notify("warn", t("Referenced block not found"));
+      return;
+    }
+    void jumpToBlock(targetId, !!e.shiftKey);
+  };
 
   return (
-    <div
-      className="block-notes-popup"
-      style={popupStyle(popup.anchor)}
-      onMouseDown={(e) => e.stopPropagation()}
-      onKeyDown={(e) => e.stopPropagation()}
+    <span
+      className="block-notes-chip"
+      onMouseDown={(e: any) => e.preventDefault()}
+      onClick={onClick}
     >
-      <div className="block-notes-popup-quote" title={popup.quote}>
-        {popup.quote}
+      {text}
+    </span>
+  );
+}
+
+function NoteTooltip({
+  tooltip,
+  onEdit,
+}: {
+  tooltip: TooltipData;
+  onEdit: (target: TooltipData) => void;
+}) {
+  const tipRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    const el = tipRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const width = rect.width || 160;
+    const height = rect.height || 40;
+    const margin = 8;
+    let left = tooltip.point.x - 30;
+    if (left + width > window.innerWidth - margin) {
+      left = window.innerWidth - margin - width;
+    }
+    if (left < margin) left = margin;
+    let top = tooltip.point.y + POINTER_OFFSET + 4;
+    if (top + height > window.innerHeight - margin) {
+      top = tooltip.point.y - height - POINTER_OFFSET;
+    }
+    if (top < margin) top = margin;
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+    el.style.visibility = "visible";
+  });
+
+  const handleClick = (e: any) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onEdit(tooltip);
+  };
+  return (
+    <div
+      ref={tipRef}
+      className="block-notes-tooltip"
+      style={{ position: "fixed", left: 0, top: 0, visibility: "hidden" }}
+      onMouseDown={(e: any) => e.preventDefault()}
+      onClick={handleClick}
+    >
+      <div className="block-notes-tooltip-body">
+        {tooltip.args.note.segs.map((seg, i) =>
+          seg.t === "t" ? (
+            <span key={i}>{seg.v}</span>
+          ) : (
+            <ViewChip key={i} hostId={tooltip.ctx.hostId} seg={seg} />
+          ),
+        )}
       </div>
-      <textarea
-        ref={textareaRef}
-        className="block-notes-textarea"
-        placeholder={t("Write a note...")}
-        rows={4}
-        value={value}
-        onChange={(e) => setValue(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") {
-            e.preventDefault();
-            onCancel();
-            return;
-          }
-          if (e.key === "Enter" && !e.shiftKey) {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-            e.preventDefault();
-            onSave(value);
-          }
-        }}
-      />
-      <div className="block-notes-hint">
-        {t("Enter to save · Shift+Enter for a new line · Esc to cancel")}
-      </div>
-      <div className="block-notes-popup-actions">
-        {popup.mode === "edit" ? (
-          <button
-            className="block-notes-btn block-notes-btn-danger"
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={onDelete}
-          >
-            {t("Delete")}
-          </button>
-        ) : null}
-        <button
-          className="block-notes-btn"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={onCancel}
-        >
-          {t("Cancel")}
-        </button>
-        <button
-          className="block-notes-btn block-notes-btn-primary"
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => onSave(value)}
-        >
-          {t("Save")}
-        </button>
-      </div>
+      <div className="block-notes-tooltip-hint">{t("Click to edit")}</div>
     </div>
   );
 }
@@ -204,7 +243,7 @@ function Layer() {
   const ui = useSnapshot(uiState) as UiState;
 
   useEffect(() => {
-    if (!ui.popup) return;
+    if (!ui.popup) return undefined;
     const onMouseDown = (e: MouseEvent) => {
       const el = document.querySelector(".block-notes-popup");
       if (el && e.target instanceof Node && el.contains(e.target)) return;
@@ -214,35 +253,50 @@ function Layer() {
     return () => document.removeEventListener("mousedown", onMouseDown, true);
   }, [ui.popup?.session]);
 
-  const handleEdit = (target: NoteTarget) => {
-    uiState.tooltip = null;
-    editNoteHandler?.(target);
+  const handleEdit = (target: TooltipData) => {
+    const tipEl = rootEl?.querySelector<HTMLElement>(".block-notes-tooltip");
+    const rect = tipEl?.getBoundingClientRect();
+    const anchor: Rect = rect
+      ? {
+          left: rect.left,
+          top: rect.top,
+          right: rect.right,
+          bottom: rect.bottom,
+          width: rect.width,
+          height: rect.height,
+        }
+      : target.anchor;
+    hideTooltip();
+    editNoteHandler?.({
+      ctx: target.ctx,
+      noteID: target.noteID,
+      anchor,
+    });
   };
 
   return (
-    <div className={`block-notes-layer${ui.dark ? " block-notes-dark" : ""}`}>
-      {ui.highlights.map((h) => {
-        const active =
-          ui.tooltip != null && ui.tooltip.noteId === h.noteId && ui.tooltip.blockId === h.blockId;
-        return (
-          <div
-            key={h.key}
-            className={`block-notes-hl${active ? " block-notes-hl-active" : ""}`}
-            style={{ left: h.left, top: h.top, width: h.width, height: h.height }}
-          />
-        );
-      })}
-      {ui.tooltip ? <NoteTooltip target={ui.tooltip as NoteTarget} onEdit={handleEdit} /> : null}
+    <>
+      {ui.tooltip ? (
+        <NoteTooltip
+          key={`${ui.tooltip.ctx.hostId}:${ui.tooltip.noteID}`}
+          tooltip={ui.tooltip as TooltipData}
+          onEdit={handleEdit}
+        />
+      ) : null}
       {ui.popup ? (
         <NoteEditor
           key={ui.popup.session}
-          popup={ui.popup as PopupState}
-          onSave={(content) => finishPopup({ action: "save", content })}
+          mode={ui.popup.mode}
+          hostId={ui.popup.hostId}
+          initialSegs={ui.popup.initialSegs}
+          canDelete={ui.popup.canDelete}
+          anchor={ui.popup.anchor}
+          onSave={(segs) => finishPopup({ action: "save", segs })}
           onDelete={() => finishPopup({ action: "delete" })}
           onCancel={() => finishPopup({ action: "cancel" })}
         />
       ) : null}
-    </div>
+    </>
   );
 }
 
@@ -255,21 +309,23 @@ function finishPopup(result: EditorResult): void {
 
 export function openNoteEditor(opts: {
   mode: "create" | "edit";
-  quote: string;
-  initialContent: string;
   anchor: Rect;
+  hostId: DbId;
+  initialSegs: EditSeg[];
+  canDelete: boolean;
 }): Promise<EditorResult> {
   finishPopup({ action: "cancel" });
-  uiState.tooltip = null;
+  hideTooltip();
   popupSession += 1;
   return new Promise<EditorResult>((resolve) => {
     pendingPopup = resolve;
     uiState.popup = {
       session: popupSession,
       mode: opts.mode,
-      quote: opts.quote,
-      initialContent: opts.initialContent,
       anchor: opts.anchor,
+      hostId: opts.hostId,
+      initialSegs: opts.initialSegs,
+      canDelete: opts.canDelete,
     };
   });
 }
@@ -278,186 +334,75 @@ export function closeNoteEditor(): void {
   finishPopup({ action: "cancel" });
 }
 
-function highlightsEqual(a: Highlight[], b: Highlight[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i];
-    const y = b[i];
-    if (
-      x.key !== y.key ||
-      x.left !== y.left ||
-      x.top !== y.top ||
-      x.width !== y.width ||
-      x.height !== y.height ||
-      x.note !== y.note ||
-      x.text !== y.text ||
-      x.start !== y.start ||
-      x.end !== y.end
-    ) {
-      return false;
-    }
+function showTooltipForSpan(span: HTMLElement, point: Point): void {
+  if (hoveredSpan === span && uiState.tooltip != null) return;
+  const noteID = noteIdFromElement(span);
+  if (!noteID) {
+    hideTooltip();
+    return;
   }
-  return true;
-}
-
-function updateHighlights(): void {
-  if (!rootEl) return;
-  if (stateDirty) {
-    stateDirty = false;
-    cachedNoteBlocks = readAllNoteBlocks();
+  const ctx = domContextFromElement(span);
+  if (!ctx) {
+    hideTooltip();
+    return;
   }
-  const next: Highlight[] = [];
-  for (const [blockId, notes] of cachedNoteBlocks) {
-    for (const note of notes) {
-      const located = locateNoteInBlock(blockId, note.start, note.end, note.text);
-      if (!located) continue;
-      for (let i = 0; i < located.rects.length; i++) {
-        const rect = located.rects[i];
-        next.push({
-          key: `${blockId}:${note.id}:${i}`,
-          noteId: note.id,
-          blockId,
-          left: rect.left,
-          top: rect.top,
-          width: rect.width,
-          height: rect.height,
-          anchor: rect,
-          text: located.text,
-          note: note.note,
-          start: located.start,
-          end: located.end,
-        });
-      }
-    }
+  const found = findNoteFragments(ctx.hostId, noteID);
+  if (!found) {
+    hideTooltip();
+    return;
   }
-  if (highlightsEqual(latestHighlights, next)) return;
-  latestHighlights = next;
-  uiState.highlights = next;
-  if (uiState.tooltip) uiState.tooltip = null;
-}
-
-function scheduleUpdate(): void {
-  if (rafId != null) return;
-  rafId = requestAnimationFrame(() => {
-    rafId = null;
-    updateHighlights();
-  });
-}
-
-export function refreshOverlay(): void {
-  stateDirty = true;
-  scheduleUpdate();
-}
-
-function hitTest(x: number, y: number): Highlight | null {
-  for (let i = latestHighlights.length - 1; i >= 0; i--) {
-    const h = latestHighlights[i];
-    if (
-      x >= h.left - 2 &&
-      x <= h.left + h.width + 2 &&
-      y >= h.top - 2 &&
-      y <= h.top + h.height + 2
-    ) {
-      return h;
-    }
-  }
-  return null;
+  hoveredSpan = span;
+  uiState.tooltip = {
+    ctx,
+    noteID,
+    args: found.args,
+    point,
+    anchor: rectOfElement(span),
+  };
+  bindDismissListeners();
 }
 
 function handleMouseMove(e: MouseEvent): void {
+  pointer = { x: e.clientX, y: e.clientY };
   if (uiState.popup) return;
-  const hit = hitTest(e.clientX, e.clientY);
-  if (hit) {
-    const current = uiState.tooltip;
-    if (
-      current &&
-      current.noteId === hit.noteId &&
-      current.blockId === hit.blockId &&
-      current.anchor.left === hit.anchor.left &&
-      current.anchor.top === hit.anchor.top
-    ) {
-      return;
-    }
-    uiState.tooltip = {
-      blockId: hit.blockId,
-      noteId: hit.noteId,
-      text: hit.text,
-      start: hit.start,
-      end: hit.end,
-      note: hit.note,
-      anchor: hit.anchor,
-    };
+  const target = e.target instanceof Element ? e.target : null;
+  const span = target?.closest<HTMLElement>(".orca-inline.knote") ?? null;
+  if (span && isKnoteElement(span)) {
+    cancelHide();
+    showTooltipForSpan(span, pointer);
     return;
   }
-  if (uiState.tooltip) {
-    const tipEl = rootEl?.querySelector<HTMLElement>(".block-notes-tooltip");
-    if (tipEl) {
-      const r = tipEl.getBoundingClientRect();
-      if (
-        e.clientX >= r.left - 6 &&
-        e.clientX <= r.right + 6 &&
-        e.clientY >= r.top - 6 &&
-        e.clientY <= r.bottom + 6
-      ) {
-        return;
-      }
+  if (uiState.tooltip != null) {
+    if (pointerInTooltip()) {
+      cancelHide();
+      return;
     }
-    uiState.tooltip = null;
+    scheduleHide();
   }
 }
 
-function handleMouseLeave(): void {
-  if (uiState.popup) return;
-  uiState.tooltip = null;
-}
-
-export function mountOverlay(onEditNote: (target: NoteTarget) => void): void {
-  editNoteHandler = onEditNote;
+export function mountOverlay(handlers: {
+  onEditNote: (target: NoteTarget) => void;
+}): void {
+  editNoteHandler = handlers.onEditNote;
   rootEl = document.createElement("div");
   rootEl.id = "block-notes-root";
   document.body.appendChild(rootEl);
   reactRoot = (window.ReactDOM as any).createRoot(rootEl);
   reactRoot!.render(<Layer />);
 
-  darkMode = orca.state.themeMode === "dark";
-  uiState.dark = darkMode;
-  stateDirty = true;
-
   document.addEventListener("mousemove", handleMouseMove, { passive: true });
-  document.addEventListener("mouseleave", handleMouseLeave);
-  document.addEventListener("scroll", scheduleUpdate, { capture: true, passive: true });
-  window.addEventListener("resize", scheduleUpdate);
-
-  const mainEl = document.getElementById("main") ?? document.body;
-  observer = new MutationObserver(scheduleUpdate);
-  observer.observe(mainEl, { childList: true, subtree: true, characterData: true });
 
   unsubscribeState = window.Valtio.subscribe(orca.state, () => {
-    const dark = orca.state.themeMode === "dark";
-    if (dark !== darkMode) {
-      darkMode = dark;
-      uiState.dark = dark;
-    }
-    stateDirty = true;
-    scheduleUpdate();
+    hideTooltip();
   });
-
-  scheduleUpdate();
 }
 
 export function unmountOverlay(): void {
-  if (rafId != null) {
-    cancelAnimationFrame(rafId);
-    rafId = null;
-  }
-  observer?.disconnect();
-  observer = null;
   unsubscribeState?.();
   unsubscribeState = null;
   document.removeEventListener("mousemove", handleMouseMove);
-  document.removeEventListener("mouseleave", handleMouseLeave);
-  document.removeEventListener("scroll", scheduleUpdate, true);
-  window.removeEventListener("resize", scheduleUpdate);
+  unbindDismissListeners();
   finishPopup({ action: "cancel" });
   if (reactRoot) {
     reactRoot.unmount();
@@ -465,8 +410,7 @@ export function unmountOverlay(): void {
   }
   rootEl?.remove();
   rootEl = null;
-  latestHighlights = [];
-  cachedNoteBlocks = new Map();
-  stateDirty = true;
+  hoveredSpan = null;
+  cancelHide();
   editNoteHandler = null;
 }
